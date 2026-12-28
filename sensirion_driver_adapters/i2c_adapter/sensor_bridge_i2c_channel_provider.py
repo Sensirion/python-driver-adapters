@@ -23,6 +23,7 @@ from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel
 from sensirion_driver_adapters.i2c_adapter.i2c_streaming_channel import (
     I2cStreamingChannel,
 )
+from sensirion_driver_adapters.i2c_adapter.transceiver import I2cTransceiver
 from sensirion_driver_adapters.streaming_channel import Measurement, MeasurementBufferOverrunError, MeasurementStream
 from sensirion_driver_adapters.transfer import Transfer, execute_transfer
 
@@ -225,7 +226,7 @@ class SensorBridgeI2cChannelProvider(I2cChannelProvider):
         self.serial_baud_rate = serial_baud_rate
         self._shdlc_port: Optional[ShdlcSerialPort] = None
         self._sensor_bridge: Optional[SensorBridgeShdlcDevice] = None
-        self._i2c_transceiver: Optional[SensorBridgeI2cProxy] = None
+        self._i2c_transceiver: Optional[I2cTransceiver] = None
         self._streams: List[SensorBridgeMeasurementStream] = []
 
     def release_channel_resources(self):
@@ -260,7 +261,7 @@ class SensorBridgeI2cChannelProvider(I2cChannelProvider):
         time.sleep(0.1)
 
     def get_channel(self, slave_address: int,
-                    crc_parameters: Tuple[int, int, int, int]) -> I2cStreamingChannel:
+                    crc_parameters: Optional[Tuple[int, int, int, int]]) -> I2cStreamingChannel:
         """
         Create and return an initialized channel based on an I2cConnection.
 

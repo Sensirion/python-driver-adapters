@@ -9,6 +9,7 @@ from sensirion_i2c_driver import CrcCalculator
 from sensirion_driver_adapters.i2c_adapter import linux_i2c_channel_provider as linux
 from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel
 from sensirion_driver_adapters.i2c_adapter.i2c_streaming_channel import I2cStreamingChannel
+from sensirion_driver_adapters.i2c_adapter.transceiver import I2cTransceiver
 from sensirion_driver_adapters.rx_tx_data import RxData, TxData
 from sensirion_driver_adapters.streaming_channel import MeasurementBufferOverrunError
 from sensirion_driver_adapters.transfer import Transfer, execute_transfer
@@ -65,8 +66,11 @@ class TransceiverFake:
     """
     API_VERSION = 1
     STATUS_OK = 0
+    STATUS_CHANNEL_DISABLED = 1
+    STATUS_NACK = 2
+    STATUS_TIMEOUT = 3
+    STATUS_UNSPECIFIED_ERROR = 4
     channel_count = None
-    description = "fake"
 
     def __init__(self) -> None:
         self.calls = []  # (address, command name or '<' for a read)
@@ -178,6 +182,8 @@ def wait_until(condition, timeout=5.0):
 
 
 def test_stream_reads_measurements(channel, transceiver):
+    assert isinstance(transceiver, I2cTransceiver)
+    assert isinstance(channel._connection._transceiver, I2cTransceiver)
     stream = create_stream(channel)
     assert transceiver.calls == []
     with opened(stream):
@@ -244,7 +250,7 @@ def test_stream_can_be_reopened_after_buffer_overrun(channel):
         with pytest.raises(MeasurementBufferOverrunError):
             stream.get_next_measurement()
     with opened(stream):
-                assert take(stream, 1)[0].data[0] > 0
+        assert take(stream, 1)[0].data[0] > 0
 
 
 def test_unexpected_error_is_raised_in_consumer(channel, channel_b, transceiver):

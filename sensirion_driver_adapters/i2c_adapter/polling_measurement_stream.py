@@ -10,6 +10,7 @@ from collections import deque
 from typing import Any, Callable, Deque, List, Optional, Set, Tuple, Union
 
 from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel
+from sensirion_driver_adapters.i2c_adapter.transceiver import ClosableI2cTransceiver
 from sensirion_driver_adapters.streaming_channel import (
     Measurement,
     MeasurementBufferOverrunError,
@@ -54,8 +55,8 @@ class I2cScheduler:
     The scheduler implements the interface of a transceiver. Hence, it can be used with an I2cConnection.
     """
 
-    def __init__(self, transceiver) -> None:
-        self._transceiver = transceiver
+    def __init__(self, transceiver: ClosableI2cTransceiver) -> None:
+        self._transceiver: ClosableI2cTransceiver = transceiver
         self._sequence = itertools.count()
         # the condition protects the members below
         self._condition = threading.Condition()
@@ -70,8 +71,8 @@ class I2cScheduler:
         return self._transceiver.API_VERSION
 
     @property
-    def description(self):
-        return self._transceiver.description
+    def STATUS_OK(self) -> int:
+        return self._transceiver.STATUS_OK
 
     @property
     def channel_count(self):
@@ -179,7 +180,7 @@ class I2cScheduler:
                 operation.result = self._transceiver.transceive(slave_address=operation.slave_address,
                                                                 tx_data=operation.tx_data, rx_length=None,
                                                                 read_delay=0.0, timeout=operation.timeout)
-                if operation.result[0] != self._transceiver.STATUS_OK:
+                if operation.result[0] != self.STATUS_OK:
                     return True
             if operation.read_delay > 0:
                 with self._condition:
@@ -191,7 +192,7 @@ class I2cScheduler:
                                                             rx_length=operation.rx_length, read_delay=0.0,
                                                             timeout=operation.timeout)
         elif operation.result is None:
-            operation.result = self._transceiver.STATUS_OK, None, b""
+            operation.result = self.STATUS_OK, None, b""
         return True
 
     @staticmethod
