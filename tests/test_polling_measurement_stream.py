@@ -243,14 +243,37 @@ def test_buffer_overrun_raises_persistent_error_and_stops_polling(channel, trans
             stream.get_next_measurement()
 
 
-def test_stream_can_be_reopened_after_buffer_overrun(channel):
+def test_stream_can_be_reopened_after_buffer_overrun(channel, transceiver, monkeypatch):
     stream = create_stream(channel, measurement_interval_us=1000, buffered_samples=1)
     with opened(stream):
         wait_until(lambda: stream._overrun_error is not None)
         with pytest.raises(MeasurementBufferOverrunError):
             stream.get_next_measurement()
+
+    second_read_started = threading.Event()
+    release_second_read = threading.Event()
+    original_transceive = transceiver.transceive
+    read_count = 0
+
+    def gate_second_read(slave_address, tx_data, rx_length, read_delay, timeout):
+        nonlocal read_count
+        if tx_data == b'\x22\x22':
+            read_count += 1
+            if read_count == 2:
+                second_read_started.set()
+                if not release_second_read.wait(timeout=5):
+                    raise TimeoutError("Timed out waiting to release the second read")
+        return original_transceive(slave_address, tx_data, rx_length, read_delay, timeout)
+
+    monkeypatch.setattr(transceiver, 'transceive', gate_second_read)
     with opened(stream):
-        assert take(stream, 1)[0].data[0] > 0
+        try:
+            assert second_read_started.wait(timeout=5)
+            measurement = stream.get_next_measurement()
+            assert measurement is not None
+            assert measurement.data[0] > 0
+        finally:
+            release_second_read.set()
 
 
 def test_unexpected_error_is_raised_in_consumer(channel, channel_b, transceiver):
