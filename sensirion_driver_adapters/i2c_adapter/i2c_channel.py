@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # (c) Copyright 2021 Sensirion AG, Switzerland
 
 from typing import Any, Iterable, Optional, Tuple

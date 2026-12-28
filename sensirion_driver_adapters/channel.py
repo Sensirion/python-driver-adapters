@@ -4,69 +4,9 @@
 from __future__ import annotations
 
 import abc
-from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Tuple, Iterator, Protocol
+from typing import Any, Iterable, Optional, Tuple
 
 from sensirion_driver_adapters.rx_tx_data import RxData
-
-
-@dataclass
-class MeasurementPacket:
-    timestamp: float
-    data: Optional[bytes]
-
-
-@dataclass
-class Measurement:
-    stream_id: int  # the id of the stream that produced this measurement
-    timestamp: float  # the timestamp of the measurement
-    data: Tuple[Any, ...]  # the measurement data
-
-
-class MeasurementStream(Protocol):
-
-    def open(self) -> Iterator[Measurement]:
-        """ Open the stream"""
-
-    def close(self):
-        """ Close the stream"""
-
-    def get_stream_id(self) -> int:
-        """Return the id of the stream"""
-
-    def __enter__(self) -> MeasurementStream:
-        """Enter the streaming context"""
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        """Exit the streaming context"""
-
-    def __iter__(self) -> Iterator[Measurement]:
-        """Open the stream and return an iterator over the measurements"""
-
-    def __next__(self) -> Measurement:
-        """Get the next measurement from the stream"""
-
-
-class StreamingChannel(Protocol):
-    def get_measurement_stream(self, tx_bytes: bytes,
-                               payload_offset: int,
-                               response: RxData,
-                               measurement_interval_us: int,
-                               buffered_samples: int = 100,
-                               sensor_busy_delay_us: int = 10,
-                               repeat_tx_data: bool = False) -> MeasurementStream:
-        """Start a measurement stream.
-
-        :param tx_bytes: The command and its parameters to trigger the measurement on the sensor.
-        :param payload_offset: The bytes up to the payload_offset represent the command id
-        :param response: The response is an object that is able to unpack a raw response.
-        :param measurement_interval_us: The interval between two measurements in microseconds.
-        :param buffered_samples: The number of samples that shall be buffered.
-        :param sensor_busy_delay_us: The number of microseconds between write data tx and read result.
-        :param repeat_tx_data: If True, the tx_bytes will be repeated for each measurement until the stream is closed.
-            Otherwise, the tx_bytes will be transmitted only once to trigger the measurement.
-        :param slave_address: Overwrite the i2c-address of the channel
-        """
 
 
 class TxRxChannel(abc.ABC):

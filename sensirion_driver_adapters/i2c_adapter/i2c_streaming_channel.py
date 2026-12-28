@@ -1,56 +1,44 @@
-# -*- coding: utf-8 -*-
 # (c) Copyright 2026 Sensirion AG, Switzerland
-import logging
-from typing import Any, Optional, Tuple, Callable, Iterable
+from typing import Callable, Optional
 
-from sensirion_driver_adapters.channel import StreamingChannel, TxRxChannel, MeasurementStream
 from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel
-from sensirion_driver_adapters.rx_tx_data import RxData
+from sensirion_driver_adapters.streaming_channel import (
+    MeasurementStream,
+    StreamingChannel,
+)
+from sensirion_driver_adapters.transfer import Transfer
 
-log = logging.getLogger(__name__)
 
+class I2cStreamingChannel(I2cChannel, StreamingChannel):
+    """An I2cChannel that is also able to create measurement streams."""
 
-class I2cStreamingChannel(StreamingChannel, TxRxChannel):
     def __init__(self,
-                 create_measurement_stream: Callable[[bytes,
-                                                      int,
-                                                      RxData,
-                                                      int,
-                                                      int,
-                                                      int,
-                                                      bool], MeasurementStream],
+                 create_measurement_stream: Callable[..., MeasurementStream],
                  i2c_channel: I2cChannel) -> None:
-        self._i2_channel = i2c_channel
+        """
+        Initialize the streaming channel.
+
+        :param create_measurement_stream:
+            Factory that is called with the arguments of get_measurement_stream as keyword arguments.
+        :param i2c_channel:
+            The channel that defines the connection, the slave address and the crc.
+        """
+        super().__init__(i2c_channel._connection,  # noqa: protected-access
+                         slave_address=i2c_channel._slave_address,  # noqa: protected-access
+                         crc=i2c_channel._crc)  # noqa: protected-access
         self._create_measurement_stream = create_measurement_stream
 
-    def get_measurement_stream(self, tx_bytes: bytes,
-                               payload_offset: int,
-                               response: RxData,
+    def get_measurement_stream(self, read_measurement: Transfer,
                                measurement_interval_us: int,
+                               open_stream: Optional[Transfer] = None,
+                               close_stream: Optional[Transfer] = None,
+                               first_read_us: int = 0,
                                buffered_samples: int = 100,
-                               sensor_busy_delay_us: int = 10,
-                               repeat_tx_data: bool = False) -> MeasurementStream:
-        measurement_stream = self._create_measurement_stream(tx_bytes,
-                                                             payload_offset,
-                                                             response,
-                                                             measurement_interval_us,
-                                                             buffered_samples,
-                                                             sensor_busy_delay_us,
-                                                             repeat_tx_data)
-        return measurement_stream
-
-    def write_read(self, tx_bytes: Iterable, payload_offset: int,
-                   response: RxData,
-                   device_busy_delay: float = 0.0,
-                   post_processing_delay: Optional[float] = None,
-                   slave_address: Optional[int] = None,
-                   ignore_errors: bool = False) -> Optional[Tuple[Any, ...]]:
-        return self._i2_channel.write_read(tx_bytes, payload_offset, response, device_busy_delay,
-                                           post_processing_delay, slave_address, ignore_errors)
-
-    def strip_protocol(self, data) -> None:
-        """"""
-        self._i2_channel.strip_protocol(data)
-
-    def timeout(self) -> float:
-        return self._i2_channel.timeout
+                               repeat_tx_data: bool = True) -> MeasurementStream:
+        return self._create_measurement_stream(read_measurement=read_measurement,
+                                               measurement_interval_us=measurement_interval_us,
+                                               open_stream=open_stream,
+                                               close_stream=close_stream,
+                                               first_read_us=first_read_us,
+                                               buffered_samples=buffered_samples,
+                                               repeat_tx_data=repeat_tx_data)

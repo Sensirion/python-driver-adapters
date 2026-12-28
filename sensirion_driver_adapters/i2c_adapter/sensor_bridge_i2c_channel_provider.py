@@ -1,125 +1,204 @@
-# -*- coding: utf-8 -*-
 # (c) Copyright 2023 Sensirion AG, Switzerland
 
+import logging
+import threading
 import time
-from datetime import datetime, timezone
+from collections import deque
 from functools import partial
-from typing import Optional, Tuple, Iterator, List
+from typing import Any, Deque, List, Optional, Tuple, Union
 
 from sensirion_i2c_driver import I2cConnection
-from sensirion_i2c_driver.errors import I2cChecksumError
-from sensirion_shdlc_driver import ShdlcSerialPort, ShdlcConnection
-from sensirion_shdlc_sensorbridge import (SensorBridgePort,
-                                          SensorBridgeShdlcDevice,
-                                          SensorBridgeI2cProxy)
-from sensirion_shdlc_sensorbridge.device import ReadBufferResponse, RepeatedTransceiveHandle
+from sensirion_shdlc_driver import ShdlcConnection, ShdlcSerialPort
+from sensirion_shdlc_sensorbridge import (
+    SensorBridgeI2cProxy,
+    SensorBridgePort,
+    SensorBridgeShdlcDevice,
+)
+from sensirion_shdlc_sensorbridge.device import (
+    RepeatedTransceiveHandle,
+)
 
-from sensirion_driver_adapters.channel import TxRxChannel, MeasurementStream, Measurement
 from sensirion_driver_adapters.channel_provider import I2cChannelProvider
-from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel, RxData
-from sensirion_driver_adapters.i2c_adapter.i2c_streaming_channel import I2cStreamingChannel
+from sensirion_driver_adapters.i2c_adapter.i2c_channel import I2cChannel
+from sensirion_driver_adapters.i2c_adapter.i2c_streaming_channel import (
+    I2cStreamingChannel,
+)
+from sensirion_driver_adapters.streaming_channel import Measurement, MeasurementBufferOverrunError, MeasurementStream
+from sensirion_driver_adapters.transfer import Transfer, execute_transfer
+
+log = logging.getLogger(__name__)
 
 
 class SensorBridgeMeasurementStream(MeasurementStream):
     def __init__(self, sensor_bridge: SensorBridgeShdlcDevice,
                  sensor_bridge_port: SensorBridgePort,
                  channel: I2cChannel,
-                 tx_bytes: bytes,
-                 payload_offset: int,
-                 response: RxData,
+                 read_measurement: Transfer,
                  measurement_interval_us: int,
-                 buffered_samples: int = 100,
-                 sensor_busy_delay_us: int = 10):
-        self._tx_bytes = tx_bytes
-        self._payload_offset = payload_offset
+                 open_stream: Optional[Transfer] = None,
+                 close_stream: Optional[Transfer] = None,
+                 first_read_us: int = 0,
+                 buffered_samples: int = 100):
+        response = read_measurement.rx_data
+        if response is None:
+            raise ValueError("The transfer to read the measurements needs to have a response!")
+        if measurement_interval_us <= 0 or buffered_samples <= 0:
+            raise ValueError("The measurement interval and the number of buffered samples need to be positive!")
+        crc = channel._crc  # noqa: protected-access
+        slave_address = read_measurement.slave_address
+        if slave_address is None:
+            slave_address = channel._slave_address  # noqa: protected-access
+
+        self._open_stream = open_stream
+        self._close_stream = close_stream
+        self._first_read_us = first_read_us
+        # the sensor bridge sends the raw bytes, hence the CRCs have to be included
+        self._tx_bytes = I2cChannel.build_tx_data(read_measurement.pack(), read_measurement.command_width, crc)
         self._response_descriptor = response
         self._measurement_interval_us = measurement_interval_us
         self._buffered_samples = buffered_samples
-        self._sensor_busy_delay_us = sensor_busy_delay_us
+        self._sensor_busy_delay_us = round(read_measurement.device_busy_delay * 1_000_000)
         self._channel = channel
-        self._i2c_address = channel._slave_address  # noqa: protected-access
+        self._i2c_address = slave_address
         self._sensor_bridge_port = sensor_bridge_port
         self._sensor_bridge = sensor_bridge
-        self._rx_length = response.rx_length * 3 // 2
+        self._rx_length = response.rx_length if crc is None else response.rx_length * 3 // 2
         self._handle: Optional[RepeatedTransceiveHandle] = None
-        self._start_time = datetime.now(tz=timezone.utc).timestamp()
-        self._stream_iterator = None
+        self._start_time = 0.0
+        self._is_open = False
+        self._open_result: Optional[Tuple[Any, ...]] = None
+        self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._buffer: Deque[Union[Measurement, Exception]] = deque(maxlen=2 * buffered_samples)
+        self._error: Optional[Exception] = None
+        self._overrun_error: Optional[MeasurementBufferOverrunError] = None
+        self._next_fetch_ns = 0
+        self._poll_interval_s = min(max(measurement_interval_us * buffered_samples / 1_000_000, 0.001), 0.05)
 
-    def open(self) -> MeasurementStream:
-        self._handle: RepeatedTransceiveHandle = self._sensor_bridge.start_repeated_i2c_transceive(
-            self._sensor_bridge_port,
-            self._measurement_interval_us,
-            self._i2c_address,
-            self._tx_bytes,
-            self._rx_length,
-            timeout_us=1000,
-            read_delay_us=self._sensor_busy_delay_us)
-        self._start_time = datetime.now(tz=timezone.utc).timestamp()
-        time.sleep(self._buffered_samples * self._measurement_interval_us / 1000000)
-        return self
+    def open(self) -> None:
+        if self._is_open:
+            return
+        if self._open_stream is not None:
+            self._open_result = execute_transfer(self._channel, self._open_stream)
+        self._is_open = True
+        try:
+            time.sleep(self._first_read_us / 1_000_000)
+            self._handle = self._sensor_bridge.start_repeated_i2c_transceive(
+                self._sensor_bridge_port,
+                self._measurement_interval_us,
+                self._i2c_address,
+                self._tx_bytes,
+                self._rx_length,
+                timeout_us=self._sensor_busy_delay_us + 1000,  # the timeout must be larger than the read delay
+                read_delay_us=self._sensor_busy_delay_us)
+            with self._lock:
+                self._start_time = time.time()
+                self._buffer.clear()
+                self._error = None
+                self._overrun_error = None
+                self._next_fetch_ns = (time.monotonic_ns() + self._sensor_busy_delay_us * 1000
+                                       + int(self._poll_interval_s * 1_000_000_000))
+                self._stop.clear()
+            self._worker = threading.Thread(target=self._collect_measurements, name="sensor-bridge-stream", daemon=True)
+            self._worker.start()
+        except BaseException:  # __exit__ is not called if __enter__ fails
+            self.close()
+            raise
 
     def close(self) -> None:
-        print("closing stream")
-        if self._handle is not None:
-            self._sensor_bridge.stop_repeated_i2c_transceive(self._handle)
-            self._handle = None
-            self._stream_iterator = None
-
-    def __enter__(self) -> MeasurementStream:
-        return self.open()
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
+        if not self._is_open:
+            return
+        self._is_open = False
+        self._stop.set()
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.is_alive():
+            worker.join()
+        handle, self._handle = self._handle, None
+        with self._lock:
+            self._buffer.clear()
         try:
-            self.close()
-            self._stream_iterator = None
-            return False
-        except Exception:  # noqa
-            return True
+            if handle is not None:
+                self._sensor_bridge.stop_repeated_i2c_transceive(handle)
+        finally:
+            if self._close_stream is not None:
+                execute_transfer(self._channel, self._close_stream)
 
-    def __iter__(self) -> Iterator[Measurement]:
-        self._stream_iterator = self.get_next_measurement()
-        return self
+    def get_open_result(self) -> Optional[Tuple[Any, ...]]:
+        return self._open_result
 
-    def __next__(self) -> Measurement:
-        assert self._stream_iterator is not None, "Illegal state: Stream iterator is None!"
-        return next(self._stream_iterator)
+    def get_stream_id(self) -> int:
+        if not self._is_open or self._handle is None:
+            raise RuntimeError("The measurement stream is not open!")
+        return self._handle.raw_handle
 
-    def get_next_measurement(self) -> Iterator[Measurement]:
-        def handle_buffer_response(response: ReadBufferResponse) -> List[Optional[bytes]]:
-            lost_packets = response.lost_bytes % self._rx_length
-            measurement_data = [None for _ in range(lost_packets)]
-            measurement_data += [None if d.error else d.data for d in response.values]
-            return measurement_data
+    def due(self) -> int:
+        with self._lock:
+            if not self._is_open:
+                raise RuntimeError("The measurement stream is not open!")
+            if self._buffer or self._error is not None or self._overrun_error is not None:
+                return time.monotonic_ns()
+        # Do not hold _lock while waiting: get_next_measurement() must remain non-blocking.
+        with self._fetch_lock, self._lock:
+            if self._buffer or self._error is not None or self._overrun_error is not None:
+                return time.monotonic_ns()
+            return self._next_fetch_ns
 
-        interval_s = self._measurement_interval_us / 1_000_000
-        while self._handle is not None:
-            buffer_response: ReadBufferResponse = self._sensor_bridge.read_buffer(self._handle)
-            receive_time = datetime.now(tz=timezone.utc).timestamp()
-            measurements = handle_buffer_response(buffer_response)
-            computed_interval_s = interval_s
-            if len(measurements) > 0:
-                computed_interval_s = (receive_time - self._start_time) / len(measurements)
-            effective_measurement_interval = min(interval_s,
-                                                 computed_interval_s)  # shrink but to not extend the interval
-            start_time = self._start_time
-            for data in measurements:
-                unpacked_data = None
-                if data is not None:
-                    try:
-                        unpacked_data = self._channel.strip_protocol(data)
-                    except I2cChecksumError:  # errors are reported the same way as lost packets
-                        ...
-                yield Measurement(stream_id=self._handle.raw_handle,
-                                  timestamp=start_time,
-                                  data=None if data is None else self._response_descriptor.unpack(unpacked_data))
-                start_time += effective_measurement_interval
-            new_start_time = datetime.now(tz=timezone.utc).timestamp()
-            start_time = min(start_time, new_start_time)  # measurements must not be in the future
-            next_receive_time = receive_time + effective_measurement_interval * self._buffered_samples
-            sleep_time = max(0.0, (next_receive_time - new_start_time))
-            if sleep_time > 1.0:
-                time.sleep(sleep_time)
-            self._start_time = start_time
+    def get_next_measurement(self) -> Optional[Measurement]:
+        with self._lock:
+            if not self._is_open:
+                raise RuntimeError("The measurement stream is not open!")
+            if self._overrun_error is not None:
+                raise self._overrun_error
+            if self._buffer:
+                result = self._buffer.popleft()
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            if self._error is not None:
+                raise self._error
+            return None
+
+    def _collect_measurements(self) -> None:
+        delay = max(0.0, (self._next_fetch_ns - time.monotonic_ns()) / 1_000_000_000)
+        while not self._stop.wait(delay):
+            with self._fetch_lock:
+                try:
+                    response = self._sensor_bridge.read_buffer(self._handle, max_reads=1)
+                    received = time.time()
+                    if response.lost_bytes:
+                        self._append_result(IOError(f"Sensor bridge lost {response.lost_bytes} bytes of measurements"))
+                    count = len(response.values)
+                    interval = min(self._measurement_interval_us / 1_000_000,
+                                   max(0.0, (received - self._start_time) / count)) if count else 0.0
+                    for index, value in enumerate(response.values):
+                        try:
+                            if value.error:
+                                raise value.error
+                            data = self._response_descriptor.unpack(self._channel.strip_protocol(value.data))
+                            result = Measurement(self._handle.raw_handle, self._start_time + index * interval, data)
+                        except Exception as error:
+                            result = error
+                        self._append_result(result)
+                    self._start_time = min(self._start_time + count * interval, received) if count else received
+                    delay = 0.0 if response.remaining_bytes else self._poll_interval_s
+                    with self._lock:
+                        self._next_fetch_ns = time.monotonic_ns() + int(delay * 1_000_000_000)
+                except Exception as error:
+                    with self._lock:
+                        self._error = error
+                    return
+
+    def _append_result(self, result: Union[Measurement, Exception]) -> None:
+        with self._lock:
+            if self._overrun_error is not None:
+                return
+            if len(self._buffer) == self._buffer.maxlen:
+                timestamp = result.timestamp if isinstance(result, Measurement) else None
+                self._overrun_error = MeasurementBufferOverrunError(timestamp)
+                return
+            self._buffer.append(result)
 
 
 class SensorBridgeI2cChannelProvider(I2cChannelProvider):
@@ -158,7 +237,10 @@ class SensorBridgeI2cChannelProvider(I2cChannelProvider):
         if self._sensor_bridge is None:
             return
         for stream in self._streams:
-            stream.close()
+            try:
+                stream.close()
+            except Exception:  # noqa: a failing sensor must not prevent the release of the remaining resources
+                log.exception("Closing the measurement stream failed")
         self._streams.clear()
         assert self._sensor_bridge_port is not None, "Illegal state: SensorBridgePort is None!"
         assert self._shdlc_port is not None, "Illegal state: Shdlc port is None!"
@@ -178,7 +260,7 @@ class SensorBridgeI2cChannelProvider(I2cChannelProvider):
         time.sleep(0.1)
 
     def get_channel(self, slave_address: int,
-                    crc_parameters: Tuple[int, int, int, int]) -> TxRxChannel:
+                    crc_parameters: Tuple[int, int, int, int]) -> I2cStreamingChannel:
         """
         Create and return an initialized channel based on an I2cConnection.
 
@@ -200,22 +282,22 @@ class SensorBridgeI2cChannelProvider(I2cChannelProvider):
         return channel
 
     def _create_measurement_stream(self, i2c_channel: I2cChannel,
-                                   tx_bytes: bytes,
-                                   payload_offset: int,
-                                   response: RxData,
+                                   read_measurement: Transfer,
                                    measurement_interval_us: int,
+                                   open_stream: Optional[Transfer] = None,
+                                   close_stream: Optional[Transfer] = None,
+                                   first_read_us: int = 0,
                                    buffered_samples: int = 100,
-                                   sensor_busy_delay_us: int = 10,
-                                   _: bool = False
+                                   repeat_tx_data: bool = True  # noqa: the sensor bridge always repeats the tx data
                                    ) -> MeasurementStream:
         stream = SensorBridgeMeasurementStream(self._sensor_bridge,
                                                self._sensor_bridge_port,
                                                i2c_channel,
-                                               tx_bytes,
-                                               payload_offset,
-                                               response,
+                                               read_measurement,
                                                measurement_interval_us,
-                                               buffered_samples,
-                                               sensor_busy_delay_us)
+                                               open_stream=open_stream,
+                                               close_stream=close_stream,
+                                               first_read_us=first_read_us,
+                                               buffered_samples=buffered_samples)
         self._streams.append(stream)
         return stream
