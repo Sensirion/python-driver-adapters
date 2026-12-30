@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 # (c) Copyright 2021 Sensirion AG, Switzerland
 
+from __future__ import annotations
+
 import abc
 from typing import Any, Iterable, Optional, Tuple
 
@@ -9,8 +11,12 @@ from sensirion_driver_adapters.rx_tx_data import RxData
 
 class TxRxChannel(abc.ABC):
     """
-    This is the abstract base class for any channel. A channel is a transportation medium to transfer data from any
-    source to any destination.
+    Defines an abstract base class for bidirectional communication with a sensor device.
+
+    This class provides an interface for transmitting and receiving data with a sensor.
+    It also allows streaming measurements, stripping protocol-level data, and enforcing a
+    timeout property for communication.
+
     """
 
     @abc.abstractmethod
@@ -21,16 +27,16 @@ class TxRxChannel(abc.ABC):
                    slave_address: Optional[int] = None,
                    ignore_errors: bool = False) -> Optional[Tuple[Any, ...]]:
         """
-        Transfers the data to and from sensor.
+        Transfers the data to and from a sensor.
 
         :param tx_bytes:
             Raw bytes to be transmitted
         :param payload_offset:
-            The data my contain a header that needs to be left untouched, pushing the date through the protocol stack.
+            The data may contain a header that needs to be left untouched, pushing the date through the protocol stack.
             The Payload offset points to the end of the header and the beginning of the data
         :param response:
             The response is an object that is able to unpack a raw response.
-            It has to provide a method 'interpret_response.
+            It has to provide a method 'interpret_response'.
         :param device_busy_delay:
             Indication how long the receiver of the message will be busy until processing of the data has been
             completed.
@@ -61,7 +67,7 @@ class TxRxChannel(abc.ABC):
 
 class AbstractMultiChannel(TxRxChannel):
     """
-    This is the base class for any multi channel implementation. A multi channel is used to mimic simultaneous
+    This is the base class for any multichannel implementation. A multichannel is used to mimic simultaneous
     communication with several sensors and is used by the MultiDeviceDecorator.
     """
 

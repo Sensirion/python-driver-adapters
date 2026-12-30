@@ -7,6 +7,11 @@ Channel:
 .. automodule:: sensirion_driver_adapters.channel
    :members:
 
+Streaming-Channel
+-----------------
+.. automodule:: sensirion_driver_adapters.streaming_channel
+   :members:
+
 I2C-Channel
 -----------
 .. automodule:: sensirion_driver_adapters.i2c_adapter.i2c_channel

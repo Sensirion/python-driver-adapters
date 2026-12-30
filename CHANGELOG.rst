@@ -3,6 +3,8 @@ CHANGELOG
 
 Unreleased
 ::::::::::
+- Add measurement streams for the sensor bridge and Linux i2c devices; the open, read and close operations are
+  specified as transfers
 
 2.4.1
 :::::
